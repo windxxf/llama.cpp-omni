@@ -29,6 +29,14 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace {
 
 struct CliConfig {
@@ -358,8 +366,57 @@ static int run_synthesis(const CliConfig & cfg) {
 
 }  // namespace
 
+#ifdef _WIN32
+namespace {
+// The CRT's char** argv on Windows is encoded with the system ANSI codepage
+// (GBK on zh-CN), but the VoxCPM2 tokenizer expects UTF-8. Rebuild argv from
+// the wide command line and convert each argument to UTF-8 so that Chinese
+// text survives intact (otherwise stop prediction never fires and generation
+// runs away into near-silence gibberish).
+struct Utf8Argv {
+    std::vector<std::string> storage;
+    std::vector<char *> ptrs;
+
+    Utf8Argv(int argc, char ** argv) {
+        int wargc = 0;
+        LPWSTR * wargv = ::CommandLineToArgvW(::GetCommandLineW(), &wargc);
+        if (wargv != nullptr) {
+            storage.reserve(static_cast<size_t>(wargc));
+            for (int i = 0; i < wargc; ++i) {
+                const int nbytes = ::WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                std::string s;
+                if (nbytes > 0) {
+                    s.resize(static_cast<size_t>(nbytes));
+                    ::WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], nbytes, nullptr, nullptr);
+                }
+                storage.push_back(std::move(s));
+            }
+            ::LocalFree(wargv);
+        }
+        if (storage.empty()) {
+            storage.reserve(static_cast<size_t>(argc));
+            for (int i = 0; i < argc; ++i) storage.push_back(argv[i]);
+        }
+        ptrs.reserve(storage.size());
+        for (auto & s : storage) {
+            ptrs.push_back(s.empty() ? const_cast<char *>("") : &s[0]);
+        }
+    }
+
+    int size() const { return static_cast<int>(ptrs.size()); }
+    char ** data() { return ptrs.data(); }
+};
+}  // namespace
+#endif
+
 int main(int argc, char ** argv) {
     ggml_time_init();
+
+#ifdef _WIN32
+    Utf8Argv utf8_argv(argc, argv);
+    argc = utf8_argv.size();
+    argv = utf8_argv.data();
+#endif
 
     CliConfig cfg;
     if (!parse_args(argc, argv, cfg)) return 1;
